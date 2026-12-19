@@ -32,7 +32,7 @@ void readInteger(std::istream &in, T &value)
 struct SaveHeader
 {
     char magic[8] = {'B', 'U', 'L', 'L', 'D', 'O', 'G', '\0'};
-    uint32_t version = 11;
+    uint32_t version = 13;
     uint32_t w = 0, h = 0, d = 0;
     uint32_t seed = 0;
 };
@@ -42,7 +42,6 @@ struct SaveHeader
 bool writeSnapshot(std::ostream &out, const World &world, uint32_t seed)
 {
     SaveHeader hdr;
-    hdr.version = world.hasRotatedBlocks() ? 12 : 11;
     hdr.w = static_cast<uint32_t>(world.getWidth());
     hdr.h = static_cast<uint32_t>(world.getHeight());
     hdr.d = static_cast<uint32_t>(world.getDepth());
@@ -125,7 +124,7 @@ bool readSnapshot(std::istream &in, World &destination, uint32_t &seedOut)
     readInteger(in, hdr.seed);
     if (!in || std::string(hdr.magic, hdr.magic + 7) != "BULLDOG")
         return false;
-    if (hdr.version < 1 || hdr.version > 12)
+    if (hdr.version < 1 || hdr.version > 13)
         return false;
     if (hdr.w != destination.getWidth() || hdr.h != destination.getHeight() || hdr.d != destination.getDepth())
         return false;
@@ -166,10 +165,11 @@ bool readSnapshot(std::istream &in, World &destination, uint32_t &seedOut)
         uint8_t orientation = 0;
         if (hdr.version >= 12)
             readInteger(in, orientation);
-        if (orientation > 3 || (orientation && !isDirectional(static_cast<BlockType>(b))) ||
-            width < 1 || width > 8 || b > static_cast<uint8_t>(BlockType::Clock))
+        if (!in || orientation > 3 || width < 1 || width > 8)
             return false;
-        if (!in)
+        if (hdr.version == 13 && b == retiredAdapterId)
+            continue;
+        if (b > static_cast<uint8_t>(BlockType::Clock) || (orientation && !isDirectional(static_cast<BlockType>(b))))
             return false;
 
         // Backward compatibility: versions 1–2 were saved before XorGate was inserted
@@ -261,6 +261,8 @@ bool readSnapshot(std::istream &in, World &destination, uint32_t &seedOut)
             }
         }
     }
+    if (hdr.version < 11)
+        world.inferLegacyCableWidths();
     seedOut = hdr.seed;
     destination = std::move(world);
     return true;

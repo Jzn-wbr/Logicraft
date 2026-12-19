@@ -1,4 +1,5 @@
 #include "world.hpp"
+#include "circuit_ports.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -68,7 +69,7 @@ bool isTransparent(BlockType b)
 
 World::World(int w, int h, int d)
     : width(w), height(h), depth(d), tiles(w * h * d, BlockType::Air), orientation(w * h * d, 0), power(w * h * d, 0),
-      powerWidth(w * h * d, 8), buttonState(w * h * d, 0), buttonValue(w * h * d, 0),
+      powerWidth(w * h * d, 8), cableFaults(w * h * d), buttonState(w * h * d, 0), buttonValue(w * h * d, 0),
       buttonWidth(w * h * d, 0), splitterWidth(w * h * d, 1), splitterOrder(w * h * d, 0),
       clockFreq(w * h * d, 0), signText(w * h * d)
 {
@@ -79,10 +80,13 @@ BlockType World::get(int x, int y, int z) const { return tiles[index(x, y, z)]; 
 void World::set(int x, int y, int z, BlockType b)
 {
     int idx = index(x, y, z);
+    if (isDirectional(tiles[idx]))
+        portOutputs.erase(idx);
     tiles[idx] = b;
     orientation[idx] = 0;
     power[idx] = 0;
-    powerWidth[idx] = 8;
+    powerWidth[idx] = b == BlockType::Wire ? 1 : 8;
+    cableFaults[idx] = {};
     if (b != BlockType::Button)
     {
         buttonState[idx] = 0;
@@ -94,16 +98,8 @@ void World::set(int x, int y, int z, BlockType b)
         buttonValue[idx] = 1; // default button payload is 1 (1-bit)
         buttonWidth[idx] = 1; // default to 1-bit bus
     }
-    if (b != BlockType::Splitter)
-    {
-        splitterWidth[idx] = 1;
-        splitterOrder[idx] = 0;
-    }
-    if (b != BlockType::Merger)
-    {
-        splitterWidth[idx] = 1;
-        splitterOrder[idx] = 0;
-    }
+    splitterWidth[idx] = 1;
+    splitterOrder[idx] = 0;
     if (b != BlockType::Clock)
     {
         clockFreq[idx] = 0;
@@ -121,7 +117,10 @@ uint8_t World::getOrientation(int x, int y, int z) const { return orientation[in
 void World::setOrientation(int x, int y, int z, uint8_t turns)
 {
     int i = index(x, y, z);
-    orientation[i] = isDirectional(tiles[i]) ? turns & 3 : 0;
+    const uint8_t next = isDirectional(tiles[i]) ? turns & 3 : 0;
+    if (orientation[i] != next)
+        portOutputs.erase(i);
+    orientation[i] = next;
 }
 
 bool World::hasRotatedBlocks() const
@@ -135,7 +134,10 @@ uint8_t World::getPowerWidth(int x, int y, int z) const { return powerWidth[inde
 
 void World::setPower(int x, int y, int z, uint8_t v) { power[index(x, y, z)] = v; }
 
-void World::setPowerWidth(int x, int y, int z, uint8_t w) { powerWidth[index(x, y, z)] = w; }
+void World::setPowerWidth(int x, int y, int z, uint8_t w)
+{
+    powerWidth[index(x, y, z)] = std::clamp<uint8_t>(w, 1, 8);
+}
 
 uint8_t World::getButtonState(int x, int y, int z) const { return buttonState[index(x, y, z)]; }
 
@@ -407,106 +409,242 @@ HitInfo raycast(const World &world, float ox, float oy, float oz, float dx, floa
     return {0, 0, 0, 0, 0, 0, false};
 }
 
-void updateLogic(World &world, const CellChangeCallback &onChange, const CellChangeCallback &onWidthChange)
+namespace
+{
+std::array<int, 3> coordinates(const World &world, int flat)
+{
+    return {flat % world.getWidth(), flat / world.getWidth() / world.getDepth(),
+            flat / world.getWidth() % world.getDepth()};
+}
+
+void collectCableNetwork(const World &world, int start, int label, std::vector<int> &labels, std::vector<int> &cells)
+{
+    cells.clear();
+    cells.push_back(start);
+    labels[start] = label;
+    const auto [sx, sy, sz] = coordinates(world, start);
+    const uint8_t width = world.getPowerWidth(sx, sy, sz);
+    for (size_t cursor = 0; cursor < cells.size(); ++cursor)
+    {
+        const auto [x, y, z] = coordinates(world, cells[cursor]);
+        for (const auto &[dx, dy, dz] : circuitDirections)
+        {
+            const int nx = x + dx, ny = y + dy, nz = z + dz;
+            if (!world.inside(nx, ny, nz) || world.get(nx, ny, nz) != BlockType::Wire ||
+                world.getPowerWidth(nx, ny, nz) != width)
+                continue;
+            const int flat = world.index(nx, ny, nz);
+            if (labels[flat] == -1)
+            {
+                labels[flat] = label;
+                cells.push_back(flat);
+            }
+        }
+    }
+}
+} // namespace
+
+const CableFault &World::getCableFault(int x, int y, int z) const { return cableFaults[index(x, y, z)]; }
+
+std::vector<std::array<int, 3>> World::cableNetwork(int x, int y, int z) const
+{
+    if (!inside(x, y, z) || get(x, y, z) != BlockType::Wire)
+        return {};
+    std::vector<int> labels(totalSize(), -1), cells;
+    collectCableNetwork(*this, index(x, y, z), 0, labels, cells);
+    std::vector<std::array<int, 3>> result;
+    result.reserve(cells.size());
+    for (int flat : cells)
+        result.push_back(coordinates(*this, flat));
+    return result;
+}
+
+uint8_t World::requiredInputWidth(int x, int y, int z, int dx, int dy, int dz) const
+{
+    const BlockType type = get(x, y, z);
+    const auto [px, pz] = rotateHorizontal(dx, dz, 4 - getOrientation(x, y, z));
+    if (dy != 0)
+        return 0;
+    if ((type == BlockType::DFlipFlop && px == -1 && pz == 0) ||
+        (type == BlockType::AddGate && px == 0 && pz == -1) ||
+        (type == BlockType::Decoder && px == 1 && pz == 0))
+        return 1;
+    if (type == BlockType::Merger && px == -1 && pz == 0)
+        return getSplitterWidth(x, y, z);
+    return 0;
+}
+
+uint8_t World::suggestedCableWidth(const HitInfo &face) const
+{
+    const auto type = get(face.x, face.y, face.z);
+    if (type == BlockType::Wire)
+        return getPowerWidth(face.x, face.y, face.z);
+    if (type == BlockType::Button)
+        return getButtonWidth(face.x, face.y, face.z);
+    uint8_t required = requiredInputWidth(face.x, face.y, face.z, face.nx, face.ny, face.nz);
+    if (required)
+        return required;
+    const auto output = portOutputs.find(index(face.x, face.y, face.z));
+    const std::array<int, 3> offset{face.nx, face.ny, face.nz};
+    const auto direction = std::find(circuitDirections.begin(), circuitDirections.end(), offset);
+    if (output != portOutputs.end() && direction != circuitDirections.end())
+    {
+        uint8_t width = output->second[direction - circuitDirections.begin()].width;
+        if (width)
+            return width;
+    }
+    return 1;
+}
+
+void World::inferLegacyCableWidths()
+{
+    struct LegacyNetwork
+    {
+        std::vector<int> cells;
+        std::vector<std::pair<int, int>> ports;
+    };
+    std::vector<int> labels(totalSize(), -1);
+    std::vector<LegacyNetwork> networks;
+    for (int flat = 0; flat < totalSize(); ++flat)
+    {
+        if (tiles[flat] != BlockType::Wire || labels[flat] != -1)
+            continue;
+        int label = static_cast<int>(networks.size());
+        auto &network = networks.emplace_back();
+        collectCableNetwork(*this, flat, label, labels, network.cells);
+        for (int cell : network.cells)
+        {
+            const auto [x, y, z] = coordinates(*this, cell);
+            for (size_t face = 0; face < circuitDirections.size(); ++face)
+            {
+                const auto [dx, dy, dz] = circuitDirections[face];
+                const int nx = x + dx, ny = y + dy, nz = z + dz;
+                if (inside(nx, ny, nz))
+                {
+                    BlockType neighbor = get(nx, ny, nz);
+                    if (neighbor == BlockType::Button || isDirectional(neighbor))
+                        network.ports.emplace_back(index(nx, ny, nz), static_cast<int>(face) ^ 1);
+                }
+            }
+        }
+    }
+    if (networks.empty())
+        return;
+
+    // Infer absent width data in a scratch world so the saved tick and circuit memory survive migration.
+    World scratch = *this;
+    int stablePasses = 0;
+    for (int pass = 0; pass < 16 && stablePasses < 2; ++pass)
+    {
+        updateLogic(scratch);
+        bool changed = false;
+        for (const LegacyNetwork &network : networks)
+        {
+            uint8_t width = 0;
+            bool disagreement = false;
+            for (const auto &[source, face] : network.ports)
+            {
+                uint8_t emitted = 0;
+                if (tiles[source] == BlockType::Button)
+                    emitted = buttonWidth[source];
+                else if (auto it = scratch.portOutputs.find(source); it != scratch.portOutputs.end())
+                    emitted = it->second[face].width;
+                if (!emitted)
+                    continue;
+                if (width && width != emitted)
+                {
+                    disagreement = true;
+                    break;
+                }
+                width = emitted;
+            }
+            if (!disagreement && width && width != scratch.powerWidth[network.cells.front()])
+            {
+                changed = true;
+                for (int cell : network.cells)
+                    scratch.powerWidth[cell] = width;
+            }
+        }
+        stablePasses = changed ? 0 : stablePasses + 1;
+    }
+    for (const LegacyNetwork &network : networks)
+        for (int cell : network.cells)
+        {
+            powerWidth[cell] = scratch.powerWidth[cell];
+            power[cell] &= static_cast<uint8_t>((1u << powerWidth[cell]) - 1u);
+        }
+}
+
+void updateLogic(World &world, const CellChangeCallback &onChange, const CellChangeCallback &onCableChange)
 {
     const uint64_t clockTick = world.tick() + 1;
     world.setTick(clockTick);
     int total = world.totalSize();
     std::vector<uint8_t> next(total, 0);
     std::vector<uint8_t> nextWidth(total, 8);
-    std::vector<uint8_t> drivenWidth(total, 0);
-    std::vector<std::array<int, 3>> gateOutputs;
-    std::vector<std::array<int, 3>> notOutputs;
-    std::vector<std::array<int, 3>> addSumOutputs;
-    std::vector<std::array<int, 3>> addCoutOutputs;
-    std::vector<std::array<int, 3>> compGtOutputs;
-    std::vector<std::array<int, 3>> compEqOutputs;
-    std::vector<std::array<int, 3>> compLtOutputs;
-    std::vector<uint8_t> gateOutVal;
-    std::vector<uint8_t> gateOutWidth;
-    std::vector<uint8_t> notOutVal;
-    std::vector<uint8_t> addSumVal;
-    std::vector<uint8_t> addCoutVal;
-    std::vector<uint8_t> compGtVal;
-    std::vector<uint8_t> compEqVal;
-    std::vector<uint8_t> compLtVal;
-    std::vector<uint8_t> notOutWidth;
-    std::vector<uint8_t> addSumWidth;
-    std::vector<uint8_t> addCoutWidth;
-    std::vector<uint8_t> compGtWidth;
-    std::vector<uint8_t> compEqWidth;
-    std::vector<uint8_t> compLtWidth;
+    struct DriverContact
+    {
+        int wire;
+        int sourcePort;
+        int face;
+        uint8_t value, width;
+    };
+    std::vector<int> wires;
+    std::vector<DriverContact> contacts;
     std::vector<int> dffIndices;
     std::vector<uint8_t> dffNextClk(total, 0);
-    gateOutputs.reserve(total / 16);
-    notOutputs.reserve(total / 16);
-    addSumOutputs.reserve(total / 16);
-    addCoutOutputs.reserve(total / 16);
-    gateOutVal.reserve(total / 16);
-    gateOutWidth.reserve(total / 16);
-    notOutVal.reserve(total / 16);
-    addSumVal.reserve(total / 16);
-    addCoutVal.reserve(total / 16);
-    compGtVal.reserve(total / 16);
-    compEqVal.reserve(total / 16);
-    compLtVal.reserve(total / 16);
-    notOutWidth.reserve(total / 16);
-    addSumWidth.reserve(total / 16);
-    addCoutWidth.reserve(total / 16);
-    compGtWidth.reserve(total / 16);
-    compEqWidth.reserve(total / 16);
-    compLtWidth.reserve(total / 16);
 
     auto idx = [&](int x, int y, int z)
     { return world.index(x, y, z); };
-    auto powerAt = [&](int x, int y, int z) -> uint8_t
+    auto signalAt = [&](int x, int y, int z, int sourceX, int sourceY, int sourceZ) -> World::PortSignal
     {
-        if (!world.inside(x, y, z))
-            return 0;
-        return world.getPower(x, y, z);
-    };
-    auto widthAt = [&](int x, int y, int z) -> uint8_t
-    {
-        if (!world.inside(x, y, z))
-            return 8;
-        return world.getPowerWidth(x, y, z);
-    };
-    std::vector<int> queue;
-    queue.reserve(total / 4);
-    auto pushWire = [&](int x, int y, int z, uint8_t val, uint8_t width)
-    {
-        if (!world.inside(x, y, z) || (!val && world.get(x, y, z) != BlockType::Wire))
-            return;
-        int i = idx(x, y, z);
-        uint8_t combined = next[i] | val;
-        uint8_t w = std::max<uint8_t>(drivenWidth[i], width == 0 ? 8 : width);
-        if (combined != next[i] || w != drivenWidth[i])
+        if (!world.inside(sourceX, sourceY, sourceZ))
+            return {0, 8};
+        BlockType source = world.get(sourceX, sourceY, sourceZ);
+        if (source == BlockType::Wire)
+            return {world.getPower(sourceX, sourceY, sourceZ), world.getPowerWidth(sourceX, sourceY, sourceZ)};
+        if (source == BlockType::Button)
+            return {world.getPower(sourceX, sourceY, sourceZ), world.getButtonWidth(sourceX, sourceY, sourceZ)};
+        if (isDirectional(source))
         {
-            drivenWidth[i] = w;
-            nextWidth[i] = w;
-            next[i] = combined;
-            queue.push_back(i);
+            auto result = world.portOutputs.find(idx(sourceX, sourceY, sourceZ));
+            const std::array<int, 3> direction{x - sourceX, y - sourceY, z - sourceZ};
+            const auto face = std::find(circuitDirections.begin(), circuitDirections.end(), direction);
+            if (result != world.portOutputs.end() && face != circuitDirections.end())
+            {
+                auto signal = result->second[face - circuitDirections.begin()];
+                if (signal.width)
+                    return signal;
+            }
         }
+        return {0, 8};
     };
-    auto setPower = [&](int x, int y, int z, uint8_t val, uint8_t width)
+
+    decltype(world.portOutputs) outputSignals;
+    auto emit = [&](int sx, int sy, int sz, int tx, int ty, int tz, uint8_t value, uint8_t width)
     {
-        if (!world.inside(x, y, z))
+        const std::array<int, 3> direction{tx - sx, ty - sy, tz - sz};
+        const auto it = std::find(circuitDirections.begin(), circuitDirections.end(), direction);
+        if (it == circuitDirections.end())
             return;
-        if (world.get(x, y, z) == BlockType::Wire)
-        {
-            pushWire(x, y, z, val, width);
+        const int portFace = static_cast<int>(it - circuitDirections.begin());
+        const bool button = world.get(sx, sy, sz) == BlockType::Button;
+        width = std::clamp<uint8_t>(width, 1, 8);
+        value &= static_cast<uint8_t>((1u << width) - 1u);
+        if (!button)
+            outputSignals[idx(sx, sy, sz)][portFace] = {value, width};
+
+        if (!world.inside(tx, ty, tz))
             return;
-        }
-        int i = idx(x, y, z);
-        if (next[i] == 0)
+        const BlockType target = world.get(tx, ty, tz);
+        if (target == BlockType::Wire)
         {
-            next[i] = val;
-            nextWidth[i] = width == 0 ? 8 : width;
+            const int port = idx(sx, sy, sz) * 7 + (button ? 6 : portFace);
+            contacts.push_back({idx(tx, ty, tz), port, portFace ^ 1, value, width});
         }
-        else
+        else if (target == BlockType::Led && value)
         {
-            next[i] |= val;
-            nextWidth[i] = std::max<uint8_t>(nextWidth[i], width == 0 ? 8 : width);
+            next[idx(tx, ty, tz)] = 1;
         }
     };
 
@@ -522,6 +660,11 @@ void updateLogic(World &world, const CellChangeCallback &onChange, const CellCha
             for (int x = 0; x < world.getWidth(); ++x)
             {
                 BlockType b = world.get(x, y, z);
+                if (b == BlockType::Wire)
+                {
+                    wires.push_back(idx(x, y, z));
+                    continue;
+                }
                 uint8_t out = 0;
                 const uint8_t turns = world.getOrientation(x, y, z);
                 auto port = [&](int dx, int dy, int dz)
@@ -532,22 +675,19 @@ void updateLogic(World &world, const CellChangeCallback &onChange, const CellCha
                 auto powerAtLocal = [&](int dx, int dy, int dz)
                 {
                     const auto [px, py, pz] = port(dx, dy, dz);
-                    return powerAt(px, py, pz);
+                    const auto signal = signalAt(x, y, z, px, py, pz);
+                    const uint8_t required = world.requiredInputWidth(x, y, z, px - x, py - y, pz - z);
+                    return required && required != signal.width ? uint8_t{0} : signal.value;
                 };
                 auto widthAtLocal = [&](int dx, int dy, int dz)
                 {
                     const auto [px, py, pz] = port(dx, dy, dz);
-                    return widthAt(px, py, pz);
+                    return signalAt(x, y, z, px, py, pz).width;
                 };
-                auto pushWireLocal = [&](int dx, int dy, int dz, uint8_t value, uint8_t width)
+                auto emitLocal = [&](int dx, int dy, int dz, uint8_t value, uint8_t width)
                 {
                     const auto [px, py, pz] = port(dx, dy, dz);
-                    pushWire(px, py, pz, value, width);
-                };
-                auto setPowerLocal = [&](int dx, int dy, int dz, uint8_t value, uint8_t width)
-                {
-                    const auto [px, py, pz] = port(dx, dy, dz);
-                    setPower(px, py, pz, value, width);
+                    emit(x, y, z, px, py, pz, value, width);
                 };
                 auto getLocal = [&](int dx, int dy, int dz)
                 {
@@ -565,9 +705,7 @@ void updateLogic(World &world, const CellChangeCallback &onChange, const CellCha
                         w = 8;
                     uint8_t mask = w >= 8 ? 0xFFu : static_cast<uint8_t>((1u << w) -1u);
                     out = static_cast<uint8_t>((inA & mask) & (inB & mask));
-                    gateOutputs.push_back({x, y, z});
-                    gateOutVal.push_back(out);
-                    gateOutWidth.push_back(w);
+                    emitLocal(0, 0, 1, out, w);
                     break;
                 }
                 case BlockType::OrGate:
@@ -579,9 +717,7 @@ void updateLogic(World &world, const CellChangeCallback &onChange, const CellCha
                         w = 8;
                     uint8_t mask = w >= 8 ? 0xFFu : static_cast<uint8_t>((1u << w) -1u);
                     out = static_cast<uint8_t>((inA & mask) | (inB & mask));
-                    gateOutputs.push_back({x, y, z});
-                    gateOutVal.push_back(out);
-                    gateOutWidth.push_back(w);
+                    emitLocal(0, 0, 1, out, w);
                     break;
                 }
                 case BlockType::XorGate:
@@ -593,9 +729,7 @@ void updateLogic(World &world, const CellChangeCallback &onChange, const CellCha
                         w = 8;
                     uint8_t mask = w >= 8 ? 0xFFu : static_cast<uint8_t>((1u << w) -1u);
                     out = static_cast<uint8_t>((inA & mask) ^ (inB & mask));
-                    gateOutputs.push_back({x, y, z});
-                    gateOutVal.push_back(out);
-                    gateOutWidth.push_back(w);
+                    emitLocal(0, 0, 1, out, w);
                     break;
                 }
                 case BlockType::DFlipFlop:
@@ -621,9 +755,7 @@ void updateLogic(World &world, const CellChangeCallback &onChange, const CellCha
                         nextW = dW;
                     }
 
-                    gateOutputs.push_back({x, y, z});
-                    gateOutVal.push_back(nextQ);
-                    gateOutWidth.push_back(nextW);
+                    emitLocal(0, 0, 1, nextQ, nextW);
 
                     next[idx(x, y, z)] = nextQ;
                     nextWidth[idx(x, y, z)] = nextW;
@@ -649,12 +781,8 @@ void updateLogic(World &world, const CellChangeCallback &onChange, const CellCha
                                    static_cast<uint16_t>(cin);
                     uint8_t sum = static_cast<uint8_t>(res & mask);
                     uint8_t cout = (res >> bitWidth) ? 0xFF : 0x00;
-                    addSumOutputs.push_back({x, y, z});
-                    addSumVal.push_back(sum);
-                    addSumWidth.push_back(bitWidth);
-                    addCoutOutputs.push_back({x, y, z});
-                    addCoutVal.push_back(cout);
-                    addCoutWidth.push_back(1);
+                    emitLocal(0, 0, 1, sum, bitWidth);
+                    emitLocal(0, -1, 0, cout, 1);
                     out = 0;
                     break;
                 }
@@ -666,9 +794,7 @@ void updateLogic(World &world, const CellChangeCallback &onChange, const CellCha
                     uint8_t mask = w >= 8 ? 0xFFu : static_cast<uint8_t>((1u << w) -1u);
                     uint8_t inA = powerAtLocal(+1, 0, 0) & mask; // input on +X (right)
                     out = static_cast<uint8_t>(~inA & mask);
-                    notOutputs.push_back({x, y, z});
-                    notOutVal.push_back(out);
-                    notOutWidth.push_back(w);
+                    emitLocal(-1, 0, 0, out, w);
                     break;
                 }
                 case BlockType::Button:
@@ -714,8 +840,8 @@ void updateLogic(World &world, const CellChangeCallback &onChange, const CellCha
                         out2 = busVal & mask2;                     // LSB chunk -> B2 (+X)
                         out1 = static_cast<uint8_t>((busVal >> w2) & mask1); // MSB chunk -> B1 (-X)
                     }
-                    pushWireLocal(-1, 0, 0, out1, w1); // B1 on -X
-                    pushWireLocal(+1, 0, 0, out2, w2); // B2 on +X
+                    emitLocal(-1, 0, 0, out1, w1); // B1 on -X
+                    emitLocal(+1, 0, 0, out2, w2); // B2 on +X
                     out = 0;
                     break;
                 }
@@ -741,7 +867,7 @@ void updateLogic(World &world, const CellChangeCallback &onChange, const CellCha
                         busVal = static_cast<uint8_t>(in1 | static_cast<uint8_t>(in2 << w1)); // B1 in LSB
                     else
                         busVal = static_cast<uint8_t>((in1 << w2) | in2); // B1 in MSB
-                    pushWireLocal(0, 0, +1, busVal, busW); // BUS out on +Z
+                    emitLocal(0, 0, +1, busVal, busW); // BUS out on +Z
                     out = 0;
                     break;
                 }
@@ -757,7 +883,7 @@ void updateLogic(World &world, const CellChangeCallback &onChange, const CellCha
                     uint8_t bit = static_cast<uint8_t>(selVal & 0x7u);
                     uint8_t outVal = enable ? static_cast<uint8_t>(1u << bit) : 0u;
                     uint8_t outW = static_cast<uint8_t>(1u << effectiveSelW);
-                    pushWireLocal(0, 0, +1, outVal, outW);
+                    emitLocal(0, 0, +1, outVal, outW);
                     out = 0;
                     break;
                 }
@@ -790,10 +916,7 @@ void updateLogic(World &world, const CellChangeCallback &onChange, const CellCha
                     uint8_t idxSel = static_cast<uint8_t>(selVal & 0x3u);
                     uint8_t outVal = values[idxSel];
                     uint8_t outWidth = widths[idxSel];
-                    if (outVal)
-                        pushWireLocal(+1, 0, 0, outVal, outWidth);
-                    else
-                        setPowerLocal(+1, 0, 0, 0, outWidth);
+                    emitLocal(1, 0, 0, outVal, outWidth);
                     out = 0;
                     break;
                 }
@@ -807,9 +930,7 @@ void updateLogic(World &world, const CellChangeCallback &onChange, const CellCha
                         halfPeriod = 1;
                     uint16_t period = static_cast<uint16_t>(halfPeriod * 2);
                     bool high = (clockTick % period) < halfPeriod;
-                    gateOutputs.push_back({x, y, z});
-                    gateOutVal.push_back(high ? 1u : 0u);
-                    gateOutWidth.push_back(1u);
+                    emitLocal(0, 0, 1, high ? 1u : 0u, 1u);
                     out = 0;
                     break;
                 }
@@ -836,7 +957,9 @@ void updateLogic(World &world, const CellChangeCallback &onChange, const CellCha
                          bRight == BlockType::Clock);
                     if (!leftConnected && !rightConnected)
                     {
-                        out = 0;
+                        emitLocal(0, 0, -1, 0, 1);
+                        emitLocal(0, 0, 1, 0, 1);
+                        emitLocal(0, -1, 0, 0, 1);
                         break;
                     }
                     // Treat missing widths as 1-bit to avoid degenerate mask when only one side is connected
@@ -849,16 +972,9 @@ void updateLogic(World &world, const CellChangeCallback &onChange, const CellCha
                     // Swap A/B semantics: left face is B, right face is A
                     uint8_t bVal = static_cast<uint8_t>(powerAtLocal(-1, 0, 0) & mask16);
                     uint8_t a = static_cast<uint8_t>(powerAtLocal(+1, 0, 0) & mask16);
-                    uint8_t outW = 1;
-                    compGtOutputs.push_back({x, y, z});
-                    compEqOutputs.push_back({x, y, z});
-                    compLtOutputs.push_back({x, y, z});
-                    compGtVal.push_back(a > bVal ? 1u : 0u);
-                    compEqVal.push_back(a == bVal ? 1u : 0u);
-                    compLtVal.push_back(a < bVal ? 1u : 0u);
-                    compGtWidth.push_back(outW);
-                    compEqWidth.push_back(outW);
-                    compLtWidth.push_back(outW);
+                    emitLocal(0, 0, -1, a > bVal ? 1u : 0u, 1);
+                    emitLocal(0, 0, 1, a == bVal ? 1u : 0u, 1);
+                    emitLocal(0, -1, 0, a < bVal ? 1u : 0u, 1);
                     out = 0;
                     break;
                 }
@@ -871,151 +987,86 @@ void updateLogic(World &world, const CellChangeCallback &onChange, const CellCha
                     const int flat = idx(x, y, z);
                     next[flat] = out;
                     nextWidth[flat] = world.getButtonWidth(x, y, z);
-                    queue.push_back(flat);
+                    for (const auto &[dx, dy, dz] : circuitDirections)
+                        emit(x, y, z, x + dx, y + dy, z + dz, out, nextWidth[flat]);
                 }
             }
         }
     }
 
-    auto outputPort = [&](const std::array<int, 3> &origin, int dx, int dy, int dz)
+    std::vector<int> labels(total, -1);
+    struct Network
     {
-        const auto [x, y, z] = origin;
-        const auto [rx, rz] = rotateHorizontal(dx, dz, world.getOrientation(x, y, z));
-        return std::array<int, 3>{x + rx, y + dy, z + rz};
+        int sourcePort = -1;
+        uint8_t value = 0;
+        uint8_t incompatibleWidth = 0;
+        bool multipleSources = false;
     };
-
-    for (size_t idxOut = 0; idxOut < gateOutputs.size(); ++idxOut)
+    std::vector<Network> networks;
+    std::vector<int> cells;
+    for (int flat : wires)
     {
-        const auto &g = gateOutputs[idxOut];
-        uint8_t val = gateOutVal[idxOut];
-        uint8_t w = gateOutWidth[idxOut];
-        const auto [ox, oy, oz] = outputPort(g, 0, 0, 1);
-        if (!world.inside(ox, oy, oz))
+        if (labels[flat] != -1)
             continue;
-        BlockType outB = world.get(ox, oy, oz);
-        if (outB == BlockType::Wire)
-        {
-            pushWire(ox, oy, oz, val, w);
-        }
-        else if (val)
-        {
-            setPower(ox, oy, oz, val, w);
-        }
+        collectCableNetwork(world, flat, static_cast<int>(networks.size()), labels, cells);
+        networks.emplace_back();
     }
 
-    for (size_t idxOut = 0; idxOut < addSumOutputs.size(); ++idxOut)
+    std::vector<CableFault> faults(total);
+    for (const DriverContact &contact : contacts)
     {
-        const auto &g = addSumOutputs[idxOut];
-        uint8_t val = addSumVal[idxOut];
-        uint8_t w = addSumWidth[idxOut];
-        const auto [ox, oy, oz] = outputPort(g, 0, 0, 1); // S toward +Z
-        if (!world.inside(ox, oy, oz))
-            continue;
-        BlockType outB = world.get(ox, oy, oz);
-        if (outB == BlockType::Wire)
-        {
-            pushWire(ox, oy, oz, val, w);
-        }
-        else if (val)
-        {
-            setPower(ox, oy, oz, val, w);
-        }
-    }
+        Network &network = networks[labels[contact.wire]];
+        if (network.sourcePort < 0)
+            network.sourcePort = contact.sourcePort;
+        else if (network.sourcePort != contact.sourcePort)
+            network.multipleSources = true;
 
-    for (size_t idxOut = 0; idxOut < addCoutOutputs.size(); ++idxOut)
-    {
-        const auto &g = addCoutOutputs[idxOut];
-        uint8_t val = addCoutVal[idxOut];
-        uint8_t w = addCoutWidth[idxOut];
-        int ox = g[0];
-        int oy = g[1] - 1; // Cout downward
-        int oz = g[2];
-        if (!world.inside(ox, oy, oz))
-            continue;
-        BlockType outB = world.get(ox, oy, oz);
-        if (outB == BlockType::Wire)
-        {
-            pushWire(ox, oy, oz, val, w);
-        }
-        else if (val)
-        {
-            setPower(ox, oy, oz, val, w);
-        }
+        if (contact.width != nextWidth[contact.wire])
+            faults[contact.wire].incompatibleWidths[contact.face] = contact.width;
+        else
+            network.value = contact.value;
     }
+    for (const DriverContact &contact : contacts)
+        if (networks[labels[contact.wire]].multipleSources)
+            faults[contact.wire].conflictingSources |= static_cast<uint8_t>(1u << contact.face);
 
-    auto pushComparatorOut = [&](const std::vector<std::array<int, 3>> &outs, const std::vector<uint8_t> &vals,
-                                 const std::vector<uint8_t> &widths, int dx, int dy, int dz)
+    for (int flat : wires)
     {
-        for (size_t idxOut = 0; idxOut < outs.size(); ++idxOut)
+        Network &network = networks[labels[flat]];
+        next[flat] = network.multipleSources ? 0 : network.value;
+        CableFault &fault = faults[flat];
+        fault.multipleSources = network.multipleSources;
+        const auto [x, y, z] = coordinates(world, flat);
+        for (size_t face = 0; face < circuitDirections.size(); ++face)
         {
-            const auto &g = outs[idxOut];
-            uint8_t val = vals[idxOut];
-            uint8_t w = widths[idxOut];
-            const auto [ox, oy, oz] = outputPort(g, dx, dy, dz);
-            if (!world.inside(ox, oy, oz))
+            const auto [dx, dy, dz] = circuitDirections[face];
+            const int tx = x + dx, ty = y + dy, tz = z + dz;
+            if (!world.inside(tx, ty, tz))
                 continue;
-            if (val)
-                pushWire(ox, oy, oz, val, w);
-            else
-                setPower(ox, oy, oz, 0, w);
+            const uint8_t otherWidth = world.get(tx, ty, tz) == BlockType::Wire ? world.getPowerWidth(tx, ty, tz) :
+                                       world.requiredInputWidth(tx, ty, tz, -dx, -dy, -dz);
+            if (otherWidth && otherWidth != nextWidth[flat])
+                fault.incompatibleWidths[face] = otherWidth;
         }
-    };
-    // ">": -Z, "=": +Z, "<": -Y
-    pushComparatorOut(compGtOutputs, compGtVal, compGtWidth, 0, 0, -1);
-    pushComparatorOut(compEqOutputs, compEqVal, compEqWidth, 0, 0, 1);
-    pushComparatorOut(compLtOutputs, compLtVal, compLtWidth, 0, -1, 0);
-
-    // NOT outputs go toward -X only (input on +X)
-    for (size_t idxOut = 0; idxOut < notOutputs.size(); ++idxOut)
-    {
-        const auto &g = notOutputs[idxOut];
-        uint8_t val = notOutVal[idxOut];
-        uint8_t w = notOutWidth[idxOut];
-        const auto [ox, oy, oz] = outputPort(g, -1, 0, 0);
-        if (!world.inside(ox, oy, oz))
-            continue;
-        BlockType outB = world.get(ox, oy, oz);
-        if (outB == BlockType::Wire)
-        {
-            pushWire(ox, oy, oz, val, w);
-        }
-        else if (val)
-        {
-            setPower(ox, oy, oz, val, w);
-        }
+        for (uint8_t incompatible : fault.incompatibleWidths)
+            if (incompatible && (!network.incompatibleWidth || incompatible < network.incompatibleWidth))
+                network.incompatibleWidth = incompatible;
     }
 
-    while (!queue.empty())
+    for (int flat : wires)
     {
-        int i = queue.back();
-        queue.pop_back();
-        int x = i % world.getWidth();
-        int y = (i / world.getWidth()) / world.getDepth();
-        int z = (i / world.getWidth()) % world.getDepth();
-        uint8_t valHere = next[i];
-
-        int nx[6] = {x + 1, x - 1, x, x, x, x};
-        int ny[6] = {y, y, y + 1, y - 1, y, y};
-        int nz[6] = {z, z, z, z, z + 1, z - 1};
-        for (int k = 0; k < 6; ++k)
+        CableFault &fault = faults[flat];
+        fault.networkMismatch = networks[labels[flat]].incompatibleWidth;
+        if (!(world.cableFaults[flat] == fault))
         {
-            int xx = nx[k], yy = ny[k], zz = nz[k];
-            if (!world.inside(xx, yy, zz))
-                continue;
-            BlockType nb = world.get(xx, yy, zz);
-            if (nb == BlockType::Wire)
-                pushWire(xx, yy, zz, valHere, nextWidth[i]);
+            world.cableFaults[flat] = fault;
+            if (onCableChange)
+            {
+                const auto [x, y, z] = coordinates(world, flat);
+                onCableChange(x, y, z);
+            }
         }
     }
-
-    auto nextAtNonLed = [&](int x, int y, int z) -> uint8_t
-    {
-        if (!world.inside(x, y, z))
-            return 0;
-        if (world.get(x, y, z) == BlockType::Led)
-            return 0;
-        return next[idx(x, y, z)];
-    };
 
     for (int y = 0; y < world.getHeight(); ++y)
     {
@@ -1025,13 +1076,12 @@ void updateLogic(World &world, const CellChangeCallback &onChange, const CellCha
             {
                 if (world.get(x, y, z) != BlockType::Led)
                     continue;
-                int nx[6] = {x + 1, x - 1, x, x, x, x};
-                int ny[6] = {y, y, y + 1, y - 1, y, y};
-                int nz[6] = {z, z, z, z, z + 1, z - 1};
-                uint8_t lit = nextAtNonLed(x, y, z);
-                for (int i = 0; i < 6 && !lit; ++i)
-                    lit = nextAtNonLed(nx[i], ny[i], nz[i]) ? 1 : 0;
-                next[idx(x, y, z)] = lit;
+                for (const auto &[dx, dy, dz] : circuitDirections)
+                {
+                    int nx = x + dx, ny = y + dy, nz = z + dz;
+                    if (world.inside(nx, ny, nz) && world.get(nx, ny, nz) == BlockType::Wire && next[idx(nx, ny, nz)])
+                        next[idx(x, y, z)] = 1;
+                }
             }
         }
     }
@@ -1053,10 +1103,10 @@ void updateLogic(World &world, const CellChangeCallback &onChange, const CellCha
                 int i = idx(x, y, z);
                 if (onChange && world.getPower(x, y, z) != next[i])
                     onChange(x, y, z);
-                if (onWidthChange && world.getPowerWidth(x, y, z) != nextWidth[i])
-                    onWidthChange(x, y, z);
+
             }
         }
     }
+    world.portOutputs = std::move(outputSignals);
     world.overwritePower(next, nextWidth);
 }

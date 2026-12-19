@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 
-project(logicraft VERSION 2.3.0 LANGUAGES CXX)
+project(logicraft VERSION 2.4.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -15,7 +15,8 @@ if(BUILD_TESTING)
   target_link_libraries(snapshot_test PRIVATE logicraft_core)
   add_test(NAME snapshot COMMAND snapshot_test
     "${CMAKE_CURRENT_SOURCE_DIR}/maps/example map.bulldog"
-    "${CMAKE_CURRENT_SOURCE_DIR}/maps/syslog.bulldog")
+    "${CMAKE_CURRENT_SOURCE_DIR}/maps/syslog.bulldog"
+    "${CMAKE_CURRENT_SOURCE_DIR}/maps/syslogupdate.bulldog")
   add_executable(editing_test tests/editing.cpp)
   target_include_directories(editing_test PRIVATE src)
   target_link_libraries(editing_test PRIVATE logicraft_core)
@@ -70,7 +71,8 @@ add_custom_command(TARGET logicraft POST_BUILD
 install(TARGETS logicraft RUNTIME DESTINATION .)
 install(FILES config.cfg DESTINATION .)
 install(DIRECTORY images DESTINATION .)
-install(DIRECTORY maps DESTINATION .)
+install(FILES "maps/example map.bulldog" maps/syslog.bulldog maps/syslogupdate.bulldog
+        DESTINATION maps)
 
 if(WIN32)
   install(FILES $<TARGET_RUNTIME_DLLS:logicraft> DESTINATION .)

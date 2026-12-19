@@ -52,6 +52,18 @@ int main(int argc, char **argv)
         if (!loadWorldFromFile(legacy, argv[i], seed))
             return 5;
 
+    // v10 omitted the width of wires. Recover it from their connected driver.
+    std::string currentBytes = bytes.str();
+    std::string oldBytes = currentBytes.substr(0, 28);
+    oldBytes[8] = 10;
+    for (int cell = 0; cell < 2; ++cell)
+        oldBytes.append(currentBytes, 36 + 10 * cell, 8);
+    oldBytes.append(currentBytes, 56, std::string::npos);
+    std::istringstream oldWithWire(oldBytes);
+    World oldCable(2, 1, 1);
+    if (!readSnapshot(oldWithWire, oldCable, seed) || oldCable.tick() != 0 || oldCable.getPowerWidth(1, 0, 0) != 5)
+        return 18;
+
     for (uint8_t turns = 0; turns < 4; ++turns)
     {
         World circuit(5, 1, 5);
@@ -62,13 +74,20 @@ int main(int argc, char **argv)
         circuit.setPower(2 + dx, 0, 2 + dz, 1);
         circuit.setPowerWidth(2 + dx, 0, 2 + dz, 3);
         circuit.set(2 - dx, 0, 2 - dz, BlockType::Wire);
+        circuit.setPowerWidth(2 - dx, 0, 2 - dz, 3);
 
         std::stringstream encoded;
         World decoded(5, 1, 5);
         if (!writeSnapshot(encoded, circuit, 42) || !readSnapshot(encoded, decoded, seed) ||
             decoded.getOrientation(2, 0, 2) != turns ||
-            static_cast<unsigned char>(encoded.str()[8]) != (turns ? 12 : 11))
+            static_cast<unsigned char>(encoded.str()[8]) != 13)
             return 6;
+        // Version 12 used the same cell bytes. Its last signal widths become fixed cable widths.
+        std::string legacyBytes = encoded.str();
+        legacyBytes[8] = 12;
+        std::istringstream legacyV12(legacyBytes);
+        if (!readSnapshot(legacyV12, decoded, seed) || decoded.getPowerWidth(2 - dx, 0, 2 - dz) != 3)
+            return 12;
         updateLogic(decoded);
         if (decoded.getPower(2 - dx, 0, 2 - dz) != 6 || decoded.getPowerWidth(2 - dx, 0, 2 - dz) != 3)
             return 7;
@@ -83,32 +102,103 @@ int main(int argc, char **argv)
         }
     }
 
-    // A zero-valued bus retains the width of its driver, including after a width-only edit.
-    World bus(5, 1, 1);
-    bus.set(0, 0, 0, BlockType::Button);
+    // A driver changing width never resizes the installed cable, even when driving zero.
+    World bus(5, 1, 3);
+    bus.set(0, 0, 1, BlockType::Button);
     for (int x = 1; x < 5; ++x)
-        bus.set(x, 0, 0, BlockType::Wire);
-    for (uint8_t width = 1; width <= 8; ++width)
-    {
-        bus.setButtonWidth(0, 0, 0, width);
-        int notified = 0;
-        updateLogic(bus, {}, [&](int x, int, int) { notified += x > 0; });
-        if (notified != 4)
-            return 9;
-        for (int x = 1; x < 5; ++x)
-            if (bus.getPower(x, 0, 0) != 0 || bus.getPowerWidth(x, 0, 0) != width)
-                return 10;
-    }
+        bus.set(x, 0, 1, BlockType::Wire);
+    bus.setButtonWidth(0, 0, 1, 8);
+    int cableChanges = 0;
+    updateLogic(bus, {}, [&](int, int, int) { ++cableChanges; });
+    if (bus.getCableFault(1, 0, 1).incompatibleWidths[0] != 8 || cableChanges != 4 ||
+        bus.getCableFault(4, 0, 1).networkMismatch != 8 || !bus.getCableFault(4, 0, 1).hasError() ||
+        bus.getPowerWidth(4, 0, 1) != 1 || bus.getPower(4, 0, 1) != 0)
+        return 9;
+    bus.toggleButton(0, 0, 1);
+    updateLogic(bus);
+    if (bus.getPower(4, 0, 1) != 0 || bus.getPowerWidth(4, 0, 1) != 1)
+        return 20;
 
-    World splitter(3, 1, 3);
-    splitter.set(1, 0, 1, BlockType::Splitter);
-    splitter.setSplitterWidth(1, 0, 1, 2);
-    splitter.set(1, 0, 0, BlockType::Wire);
-    splitter.setPowerWidth(1, 0, 0, 5);
-    splitter.set(0, 0, 1, BlockType::Wire);
-    splitter.set(2, 0, 1, BlockType::Wire);
-    updateLogic(splitter);
-    if (splitter.getPowerWidth(0, 0, 1) != 2 || splitter.getPowerWidth(2, 0, 1) != 3)
+    // The disconnected 8-bit segment stays isolated from a valid live 1-bit segment.
+    bus.setPowerWidth(3, 0, 1, 8);
+    bus.setPowerWidth(4, 0, 1, 8);
+    bus.setButtonWidth(0, 0, 1, 1);
+    bus.setButtonValue(0, 0, 1, 1);
+    bus.setButtonState(0, 0, 1, 1);
+    updateLogic(bus);
+    if (bus.getPower(2, 0, 1) != 1 || bus.getPower(3, 0, 1) != 0 ||
+        bus.getCableFault(2, 0, 1).incompatibleWidths[1] != 8 ||
+        bus.getCableFault(3, 0, 1).incompatibleWidths[0] != 1 ||
+        bus.getCableFault(1, 0, 1).networkMismatch != 8 || bus.getCableFault(4, 0, 1).networkMismatch != 1)
+        return 10;
+
+    // A source is counted by output, including when it is off.
+    bus.set(2, 0, 0, BlockType::Button);
+    updateLogic(bus);
+    if (!bus.getCableFault(1, 0, 1).multipleSources || bus.getPower(2, 0, 1) != 0 ||
+        bus.getCableFault(1, 0, 1).conflictingSources != 1 ||
+        bus.getCableFault(2, 0, 1).conflictingSources != (1u << 4))
         return 11;
+    bus.setButtonWidth(2, 0, 0, 4);
+    updateLogic(bus);
+    if (bus.getPowerWidth(2, 0, 1) != 1 || !bus.getCableFault(2, 0, 1).multipleSources ||
+        bus.getCableFault(2, 0, 1).incompatibleWidths[4] != 4)
+        return 13;
+    bus.set(2, 0, 0, BlockType::Air);
+    updateLogic(bus);
+    if (bus.getCableFault(1, 0, 1).multipleSources || bus.getPower(2, 0, 1) != 1)
+        return 14;
+    bus.setPowerWidth(3, 0, 1, 1);
+    bus.setPowerWidth(4, 0, 1, 1);
+    updateLogic(bus);
+    if (bus.getCableFault(1, 0, 1).hasError() || bus.getCableFault(4, 0, 1).hasError() ||
+        bus.getPower(4, 0, 1) != 1)
+        return 21;
+
+    // Two contacts from the same button are a single source.
+    World loop(2, 1, 2);
+    loop.set(0, 0, 0, BlockType::Button);
+    loop.toggleButton(0, 0, 0);
+    loop.set(1, 0, 0, BlockType::Wire);
+    loop.set(0, 0, 1, BlockType::Wire);
+    loop.set(1, 0, 1, BlockType::Wire);
+    updateLogic(loop);
+    if (loop.getCableFault(1, 0, 1).multipleSources || loop.getPower(1, 0, 1) != 1 ||
+        loop.cableNetwork(0, 0, 1).size() != 3)
+        return 15;
+
+    World conversion(7, 1, 6);
+    conversion.set(1, 0, 2, BlockType::Button);
+    conversion.toggleButton(1, 0, 2);
+    conversion.set(2, 0, 2, BlockType::Wire);
+    conversion.set(3, 0, 2, BlockType::Merger);
+    conversion.set(5, 0, 2, BlockType::Button);
+    conversion.setButtonWidth(5, 0, 2, 7);
+    conversion.set(4, 0, 2, BlockType::Wire);
+    conversion.setPowerWidth(4, 0, 2, 7);
+    conversion.set(3, 0, 3, BlockType::Wire);
+    conversion.setPowerWidth(3, 0, 3, 8);
+    conversion.set(3, 0, 4, BlockType::Splitter);
+    conversion.set(2, 0, 4, BlockType::Wire);
+    conversion.set(4, 0, 4, BlockType::Wire);
+    conversion.setPowerWidth(4, 0, 4, 7);
+    for (int tick = 0; tick < 3; ++tick)
+        updateLogic(conversion);
+    if (conversion.getPower(3, 0, 3) != 1 || conversion.getPowerWidth(3, 0, 3) != 8 ||
+        conversion.getPower(2, 0, 4) != 1 || conversion.getPowerWidth(2, 0, 4) != 1 ||
+        conversion.getPower(4, 0, 4) != 0 || conversion.getPowerWidth(4, 0, 4) != 7)
+        return 16;
+    if (conversion.suggestedCableWidth({3, 0, 2, 0, 0, 1, true}) != 8)
+        return 19;
+
+    // A map saved just before the adapter was removed still opens with its other cells intact.
+    currentBytes[36] = retiredAdapterId;
+    currentBytes[36 + 9] = 3;
+    std::istringstream withRetiredBlock(currentBytes);
+    World reloaded(2, 1, 1);
+    if (!readSnapshot(withRetiredBlock, reloaded, seed) || seed != 17 ||
+        reloaded.get(0, 0, 0) != BlockType::Air || reloaded.get(1, 0, 0) != BlockType::Wire ||
+        reloaded.getPowerWidth(1, 0, 0) != 5)
+        return 17;
     return 0;
 }

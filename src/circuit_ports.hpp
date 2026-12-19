@@ -4,6 +4,10 @@
 
 #include <vector>
 
+inline constexpr std::array<std::array<int, 3>, 6> circuitDirections{{
+    {-1, 0, 0}, {1, 0, 0}, {0, -1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}
+}};
+
 struct CircuitPort
 {
     int x, y, z;

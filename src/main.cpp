@@ -1250,34 +1250,64 @@ void drawClockEditBox(int winW, int winH, const std::string &freqText)
     signText(textX, textY + 90.0f, 1.5f, "Entrer pour valider, Esc pour annuler");
 }
 
-void drawWireInfoBox(int winW, int winH, uint8_t width, uint8_t value)
+std::string cableFaultText(uint8_t width, const CableFault &fault)
 {
-    float boxW = 360.0f;
-    float boxH = 200.0f;
-    float x = (winW - boxW) * 0.5f;
-    float y = (winH - boxH) * 0.5f;
-    menuPanel(x, y-25, boxW, boxH+50, "BUS");
+    auto localMismatch = std::find_if(fault.incompatibleWidths.begin(), fault.incompatibleWidths.end(),
+                                      [](uint8_t other) { return other != 0; });
+    uint8_t other = localMismatch != fault.incompatibleWidths.end() ? *localMismatch : fault.networkMismatch;
+    if (other)
+        return std::to_string(width) + " / " + std::to_string(other) + " BITS" +
+               (fault.multipleSources ? " + SOURCES MULTIPLES" : " : RACCORD INCOMPATIBLE");
+    return fault.multipleSources ? "ERREUR : PLUSIEURS SOURCES" : "";
+}
 
-    float textX = x + 18.0f;
-    float textY = y + 46.0f;
+struct WireInfoLayout
+{
+    static constexpr float width = 420.0f, height = 256.0f;
+    static constexpr float fieldWidth = 102.0f, fieldHeight = 34.0f;
+    float x, y, fieldX, fieldY;
 
-    char buf[128];
-    std::snprintf(buf, sizeof(buf), "Largeur du bus : %u bit%s", static_cast<unsigned>(width),
-                  width > 1 ? "s" : "");
-    signText(textX, textY, 2.2f, buf);
+    WireInfoLayout(int winW, int winH)
+        : x((winW - width) * 0.5f), y((winH - height) * 0.5f),
+          fieldX(x + 18), fieldY(y + 81) {}
 
-    std::snprintf(buf, sizeof(buf), "Valeur decimale : %u", static_cast<unsigned>(value));
-    signText(textX, textY + 28.0f, 2.0f, buf);
+    bool hitsWidth(float mouseX, float mouseY) const
+    {
+        return pointInRect(mouseX, mouseY, fieldX, fieldY, fieldWidth, fieldHeight);
+    }
+};
 
-    std::string bin;
-    bin.reserve(width ? width : 8);
-    uint8_t w = width ? width : 8;
-    for (int i = static_cast<int>(w) - 1; i >= 0; --i)
-        bin.push_back((value & (1u << i)) ? '1' : '0');
-    std::snprintf(buf, sizeof(buf), "Valeur binaire : %s", bin.c_str());
-    signText(textX, textY + 56.0f, 2.0f, buf);
+void drawWireInfoBox(int winW, int winH, uint8_t width, uint8_t value, const CableFault &fault,
+                     const std::string &widthText, bool selected, bool invalid)
+{
+    const WireInfoLayout layout(winW, winH);
+    const float x = layout.fieldX, y = layout.fieldY;
+    menuPanel(layout.x, layout.y, layout.width, layout.height, "BUS");
 
-    signText(textX, textY + 100.0f, 1.5f, "ESC FERMER");
+    signText(x, y - 22, 2, "LARGEUR EN BITS");
+    drawQuad(x, y, layout.fieldWidth, layout.fieldHeight, 0.20f, 0.12f, 0.06f, 0.93f);
+    drawOutline(x, y, layout.fieldWidth, layout.fieldHeight, 1.0f, invalid ? 0.28f : 0.84f, 0.4f, 0.95f, 2);
+    if (selected && !widthText.empty())
+        drawQuad(x + 7, y + 7, 20, 20, 0.52f, 0.32f, 0.12f, 1);
+    drawTextTiny(x + 11, y + 11, 2.4f, widthText, 1, 1, 1, 1);
+    if (!selected)
+    {
+        float cursorX = x + (widthText.empty() ? 10 : 24);
+        drawQuad(cursorX, y + 8, 2, 18, 1, 0.92f, 0.66f, 0.9f);
+    }
+
+    signText(x + 166, y - 22, 2, "VALEUR DU SIGNAL");
+    std::string binary;
+    for (int i = width - 1; i >= 0; --i)
+        binary.push_back((value & (1u << i)) ? '1' : '0');
+    signText(x + 166, y + 10, 2, std::to_string(value) + "  /  " + binary);
+    signText(x + 166, y + 31, 1.4f, "DECIMAL / BINAIRE");
+    const std::string error = cableFaultText(width, fault);
+    if (!error.empty())
+        signText(x, y + 66, 1.8f, error);
+    if (invalid)
+        signText(x, y + 95, 1.7f, "SAISISSEZ UNE LARGEUR DE 1 A 8");
+    signText(x, y + 133, 1.5f, "ENTREE APPLIQUER AU RESEAU   ESC FERMER");
 }
 
 void drawSplitterEditBox(int winW, int winH, bool isMerger, const std::string &widthText, bool order)
@@ -1321,13 +1351,14 @@ void initializePlayerStorage()
     SDL_free(preferred);
 
     fs::path maps = root / "maps";
-    if (fs::create_directories(maps, ec))
+    fs::create_directories(maps, ec);
+    if (!ec)
     {
         for (fs::directory_iterator it(gResourceRoot / "maps", ec), end; !ec && it != end; it.increment(ec))
         {
             std::error_code copyError;
             if (it->path().extension() == ".bulldog" && it->is_regular_file(copyError))
-                fs::copy_file(it->path(), maps / it->path().filename(), copyError);
+                fs::copy_file(it->path(), maps / it->path().filename(), fs::copy_options::skip_existing, copyError);
         }
     }
     ec.clear();
@@ -1478,6 +1509,9 @@ bool gWireInfoOpen = false;
 int gWireInfoX = 0, gWireInfoY = 0, gWireInfoZ = 0;
 uint8_t gWireInfoWidth = 0;
 uint8_t gWireInfoValue = 0;
+std::string gCableWidthText;
+bool gCableWidthSelected = false;
+bool gCableWidthInvalid = false;
 bool gSplitterEditOpen = false;
 bool gSplitterIsMerger = false;
 int gSplitterX = 0, gSplitterY = 0, gSplitterZ = 0;
@@ -1683,8 +1717,15 @@ void loadHotbar(const std::string &path, std::vector<ItemStack> &slots, int &sel
     for (ItemStack &slot : loaded)
     {
         int type, count;
-        if (!(input >> type >> count) || !BLOCKS.count(static_cast<BlockType>(type)) ||
-            count < 0 || count > maxStackSize || ((count == 0) != (type == static_cast<int>(BlockType::Air))))
+        if (!(input >> type >> count) || count < 0 || count > maxStackSize)
+        {
+            valid = false;
+            break;
+        }
+        if (type == retiredAdapterId)
+            continue;
+        if (!BLOCKS.count(static_cast<BlockType>(type)) ||
+            ((count == 0) != (type == static_cast<int>(BlockType::Air))))
         {
             valid = false;
             break;
@@ -2612,6 +2653,7 @@ int main(int argc, char **argv)
     std::vector<std::pair<BlockPosition, BlockState>> clipboard;
     bool pastePreview = false;
     uint8_t placementTurns = 0;
+    uint8_t placementCableWidth = 0;
     std::optional<BlockPosition> probe;
     std::optional<BlockPosition> brokenBlock;
     float breakEffectUntil = -1.0f;
@@ -2959,6 +3001,54 @@ int main(int argc, char **argv)
         }
         saveNoticeUntil = elapsedTime + 4.0f;
     };
+    auto placeCableWidth = [&](const HitInfo &hit)
+    {
+        if (placementCableWidth)
+            return placementCableWidth;
+        const BlockType support = world.get(hit.x, hit.y, hit.z);
+        if (support == BlockType::Wire || support == BlockType::Button || isDirectional(support))
+            return world.suggestedCableWidth(hit);
+        uint8_t width = 0;
+        for (const auto &[dx, dy, dz] : circuitDirections)
+        {
+            const int x = hit.x + hit.nx + dx, y = hit.y + hit.ny + dy, z = hit.z + hit.nz + dz;
+            if (!world.inside(x, y, z) || world.get(x, y, z) != BlockType::Wire)
+                continue;
+            const uint8_t neighborWidth = world.getPowerWidth(x, y, z);
+            if (width && width != neighborWidth)
+                return uint8_t{1};
+            width = neighborWidth;
+        }
+        return width ? width : uint8_t{1};
+    };
+    auto resizeCableNetwork = [&]
+    {
+        if (gCableWidthText.size() != 1 || gCableWidthText[0] < '1' || gCableWidthText[0] > '8')
+        {
+            gCableWidthInvalid = true;
+            return;
+        }
+        const auto requestedWidth = static_cast<uint8_t>(gCableWidthText[0] - '0');
+        std::vector<BlockEdit> changes;
+        for (const auto &position : world.cableNetwork(gWireInfoX, gWireInfoY, gWireInfoZ))
+        {
+            const auto [x, y, z] = position;
+            if (world.getPowerWidth(x, y, z) == requestedWidth)
+                continue;
+            BlockState before = BlockState::read(world, position);
+            world.setPowerWidth(x, y, z, requestedWidth);
+            world.setPower(x, y, z, 0);
+            changes.push_back({position, std::move(before), BlockState::read(world, position)});
+            markNeighborsDirty(x, y, z);
+        }
+        if (!changes.empty())
+        {
+            history.record(std::move(changes));
+            mapEdited = true;
+        }
+        gCableWidthInvalid = false;
+        gCableWidthSelected = true;
+    };
     auto editBlock = [&](Uint8 button, bool firstPress, bool forcePlace)
     {
         HitInfo hit = targetBlock();
@@ -3002,6 +3092,8 @@ int main(int argc, char **argv)
                 {
                     world.set(x, y, z, hotbarSlots[selected].type);
                     world.setOrientation(x, y, z, placementTurns);
+                    if (hotbarSlots[selected].type == BlockType::Wire)
+                        world.setPowerWidth(x, y, z, placeCableWidth(hit));
                 }
             });
             if (tutorial == 1 && hotbarSlots[selected].type == BlockType::Button)
@@ -3382,6 +3474,7 @@ int main(int argc, char **argv)
                     else if (gWireInfoOpen)
                     {
                         gWireInfoOpen = false;
+                        SDL_StopTextInput();
                         SDL_SetRelativeMouseMode(SDL_TRUE);
                         SDL_ShowCursor(SDL_FALSE);
                     }
@@ -3507,6 +3600,11 @@ int main(int argc, char **argv)
                 {
                     if (pastePreview)
                         rotateClipboard();
+                    else if (!(e.key.keysym.mod & KMOD_SHIFT) && hotbarSlots[selected].type == BlockType::Wire)
+                    {
+                        placementCableWidth = (placementCableWidth + 1) % 9;
+                        copiedSettings.reset();
+                    }
                     else if (e.key.keysym.mod & KMOD_SHIFT)
                     {
                         HitInfo hit = targetBlock();
@@ -3562,6 +3660,15 @@ int main(int argc, char **argv)
                 {
                     gButtonEditingWidth = !gButtonEditingWidth;
                 }
+                else if (gWireInfoOpen && (e.key.keysym.sym == SDLK_BACKSPACE || e.key.keysym.sym == SDLK_DELETE))
+                {
+                    gCableWidthText.clear();
+                    gCableWidthSelected = gCableWidthInvalid = false;
+                }
+                else if (gWireInfoOpen && e.key.keysym.sym == SDLK_a && (e.key.keysym.mod & KMOD_CTRL))
+                    gCableWidthSelected = true;
+                else if (gWireInfoOpen && (e.key.keysym.sym == SDLK_RETURN || e.key.keysym.sym == SDLK_KP_ENTER) && !e.key.repeat)
+                    resizeCableNetwork();
                 else if (gSplitterEditOpen && e.key.keysym.sym == SDLK_TAB)
                 {
                     gSplitterOrder = !gSplitterOrder;
@@ -3761,11 +3868,10 @@ int main(int argc, char **argv)
                         gWireInfoX = hit.x;
                         gWireInfoY = hit.y;
                         gWireInfoZ = hit.z;
-                        gWireInfoWidth = world.getPowerWidth(hit.x, hit.y, hit.z);
-                        if (gWireInfoWidth == 0)
-                            gWireInfoWidth = 8;
-                        uint8_t mask = gWireInfoWidth >= 8 ? 0xFFu : static_cast<uint8_t>((1u << gWireInfoWidth) - 1u);
-                        gWireInfoValue = static_cast<uint8_t>(world.getPower(hit.x, hit.y, hit.z) & mask);
+                        gCableWidthText = std::to_string(world.getPowerWidth(hit.x, hit.y, hit.z));
+                        gCableWidthSelected = true;
+                        gCableWidthInvalid = false;
+                        SDL_StartTextInput();
                         SDL_SetRelativeMouseMode(SDL_FALSE);
                         SDL_ShowCursor(SDL_TRUE);
                     }
@@ -3847,6 +3953,15 @@ int main(int argc, char **argv)
                             if (gSaveNameInput.size() < 32)
                                 gSaveNameInput.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
                         }
+                    }
+                }
+                else if (gWireInfoOpen)
+                {
+                    const std::string text = e.text.text;
+                    if (text.size() == 1 && text[0] >= '0' && text[0] <= '9')
+                    {
+                        gCableWidthText = text;
+                        gCableWidthSelected = gCableWidthInvalid = false;
                     }
                 }
                 else if (gSignEditOpen)
@@ -4012,6 +4127,12 @@ int main(int argc, char **argv)
                     {
                         running = false;
                     }
+                    continue;
+                }
+                if (gWireInfoOpen)
+                {
+                    if (e.button.button == SDL_BUTTON_LEFT && WireInfoLayout(winW, winH).hitsWidth(mouseX, mouseY))
+                        gCableWidthSelected = true;
                     continue;
                 }
                 if (gSignEditOpen)
@@ -4788,7 +4909,10 @@ int main(int argc, char **argv)
                 {
                     const BlockType selectedType = hotbarSlots[selected].type;
                     std::string label = std::to_string(selected + 1) + "  " + BLOCKS.at(selectedType).name;
-                    if (isDirectional(selectedType))
+                    if (selectedType == BlockType::Wire)
+                        label += "  " + std::string(SDL_GetKeyName(gConfig.actions[3])) + " LARGEUR " +
+                                 (placementCableWidth ? std::to_string(placementCableWidth) : "AUTO");
+                    else if (isDirectional(selectedType))
                     {
                         const int turns = copiedSettings && copiedSettings->type == selectedType ?
                                           copiedSettings->orientation : placementTurns;
@@ -4804,6 +4928,10 @@ int main(int argc, char **argv)
                         std::string signal = std::to_string(world.getPower(hit.x, hit.y, hit.z)) + " / " +
                                              std::to_string(world.getPowerWidth(hit.x, hit.y, hit.z)) + " BITS";
                         hudText(winW * 0.5f + 18, winH * 0.5f + 12, 2, signal);
+                        const std::string error = cableFaultText(world.getPowerWidth(hit.x, hit.y, hit.z),
+                                                                 world.getCableFault(hit.x, hit.y, hit.z));
+                        if (!error.empty())
+                            hudText(winW * 0.5f + 18, winH * 0.5f + 32, 1.6f, "! " + error);
                     }
                     else if (type == BlockType::Button)
                     {
@@ -4856,7 +4984,9 @@ int main(int argc, char **argv)
                 uint8_t mask = gWireInfoWidth >= 8 ? 0xFFu : static_cast<uint8_t>((1u << gWireInfoWidth) - 1u);
                 gWireInfoValue = static_cast<uint8_t>(world.getPower(gWireInfoX, gWireInfoY, gWireInfoZ) & mask);
             }
-            drawWireInfoBox(winW, winH, gWireInfoWidth, gWireInfoValue);
+            drawWireInfoBox(winW, winH, gWireInfoWidth, gWireInfoValue,
+                            world.getCableFault(gWireInfoX, gWireInfoY, gWireInfoZ),
+                            gCableWidthText, gCableWidthSelected, gCableWidthInvalid);
         }
         if (gSplitterEditOpen)
             drawSplitterEditBox(winW, winH, gSplitterIsMerger, gSplitterWidthBuffer, gSplitterOrder);

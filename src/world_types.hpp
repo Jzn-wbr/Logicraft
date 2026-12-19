@@ -34,6 +34,9 @@ enum class BlockType
     Clock
 };
 
+// Reserved for saves from the short-lived v13 build that included an adapter.
+inline constexpr uint8_t retiredAdapterId = 27;
+
 constexpr bool isDirectional(BlockType type)
 {
     switch (type)

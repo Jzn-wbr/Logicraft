@@ -17,7 +17,7 @@ int CHUNK_Z_COUNT = 0;
 std::vector<ChunkMesh> chunkMeshes;
 GLuint gAtlasTex = 0;
 const int ATLAS_COLS = 4;
-const int ATLAS_ROWS = 13; // increased to fit new gate tiles
+const int ATLAS_ROWS = 13;
 const int ATLAS_TILE_SIZE = 32;
 std::map<BlockType, int> gBlockTile;
 int gAndTopTile = 0;
@@ -1400,13 +1400,10 @@ void buildChunkMesh(const World &world, int cx, int cy, int cz)
                 };
                 if (b == BlockType::Wire)
                 {
-                    constexpr std::array<std::array<int, 3>, 6> offsets{{
-                        {-1, 0, 0}, {1, 0, 0}, {0, -1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}
-                    }};
                     std::array<cable::End, 6> ends{};
                     int count = 0;
                     const int width = std::clamp<int>(world.getPowerWidth(x, y, z), 1, 8);
-                    for (const auto &[dx, dy, dz] : offsets)
+                    for (const auto &[dx, dy, dz] : circuitDirections)
                     {
                         int nx = x + dx, ny = y + dy, nz = z + dz;
                         if (!world.inside(nx, ny, nz))
@@ -1430,6 +1427,9 @@ void buildChunkMesh(const World &world, int cx, int cy, int cz)
 
                     const float uBase = (tIdx % ATLAS_COLS) / static_cast<float>(ATLAS_COLS);
                     const float vBase = (tIdx / ATLAS_COLS) / static_cast<float>(ATLAS_ROWS);
+                    const CableFault &fault = world.getCableFault(x, y, z);
+                    if (fault.hasError())
+                        color = {0.10f, 0.10f, 0.10f};
                     auto cableVertex = [&](Vec3 p, Vec3 normal, float u, float v)
                     {
                         const float shade = 0.64f + 0.36f * std::clamp(0.5f + 0.5f * (normal.x * lx + normal.y * ly + normal.z * lz), 0.0f, 1.0f);
@@ -1437,7 +1437,33 @@ void buildChunkMesh(const World &world, int cx, int cy, int cz)
                                       vBase + (0.08f + 0.84f * v) / ATLAS_ROWS,
                                       color[0] * shade, color[1] * shade, color[2] * shade};
                     };
-                    cable::append(mesh.verts, {x + 0.5f, y + 0.5f, z + 0.5f}, ends, count, width, cableVertex);
+                    Vec3 center{x + 0.5f, y + 0.5f, z + 0.5f};
+                    cable::append(mesh.verts, center, ends, count, width, cableVertex);
+                    auto collarVertex = [&](Vec3 p, Vec3 normal, float u, float v)
+                    {
+                        Vertex result = cableVertex(p, normal, u, v);
+                        result.r *= 0.65f;
+                        result.g = result.b = result.r;
+                        return result;
+                    };
+                    auto faultMarkerVertex = [&](Vec3 p, Vec3 normal, float u, float v)
+                    {
+                        Vertex result = cableVertex(p, normal, u, v);
+                        result.r = 1.0f;
+                        result.g = 0.72f;
+                        result.b = 0.25f;
+                        return result;
+                    };
+                    for (size_t face = 0; face < circuitDirections.size(); ++face)
+                    {
+                        if (!fault.incompatibleWidths[face] && !(fault.conflictingSources & (1u << face)))
+                            continue;
+                        const auto [dx, dy, dz] = circuitDirections[face];
+                        Vec3 axis{static_cast<float>(dx), static_cast<float>(dy), static_cast<float>(dz)};
+                        cable::appendFaultCollar(mesh.verts, center, axis,
+                                                 std::max<int>(width, fault.incompatibleWidths[face]),
+                                                 collarVertex, faultMarkerVertex);
+                    }
                     continue;
                 }
 

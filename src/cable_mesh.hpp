@@ -30,13 +30,54 @@ struct End
     bool cap = false;
 };
 
+inline float strandRadius(int width) { return width == 1 ? 0.031f : 0.025f; }
+
+inline float braidRadius(int width)
+{
+    return width == 1 ? 0.0f : 1.04f * strandRadius(width) / std::sin(pi / width);
+}
+
+template<class MakeVertex, class MakeMarker>
+void appendFaultCollar(std::vector<Vertex> &vertices, Vec3 center, Vec3 axis, int width,
+                       MakeVertex makeVertex, MakeMarker makeMarker)
+{
+    const Vec3 u = faceReference(axis), v = cross(axis, u);
+    const float radius = braidRadius(width) + strandRadius(width) + 0.018f;
+    constexpr int sides = 10;
+    auto point = [&](int side, float distance, float row)
+    {
+        const float t = static_cast<float>(side) / sides;
+        const Vec3 normal = add(scale(u, std::cos(2 * pi * t)), scale(v, std::sin(2 * pi * t)));
+        return makeVertex(add(center, add(scale(axis, distance), scale(normal, radius))), normal, t, row);
+    };
+    for (int i = 0; i < sides; ++i)
+        vertices.insert(vertices.end(), {point(i, 0.37f, 0), point(i + 1, 0.37f, 0),
+                                         point(i + 1, 0.5f, 1), point(i, 0.5f, 1)});
+
+    // A small exclamation mark sits above the sleeve, readable on dark ground.
+    const Vec3 up = std::abs(axis.y) > 0.5f ? Vec3{0, 0, 1} : Vec3{0, 1, 0};
+    const Vec3 across = cross(axis, up);
+    const Vec3 mark = add(center, add(scale(axis, 0.435f), scale(up, radius + 0.004f)));
+    auto pixel = [&](float x, float y)
+    {
+        return makeMarker(add(mark, add(scale(across, x), scale(axis, y))), up, 0.5f, 0.5f);
+    };
+    auto bar = [&](float y0, float y1)
+    {
+        constexpr float halfWidth = 0.014f;
+        vertices.insert(vertices.end(), {pixel(-halfWidth, y0), pixel(halfWidth, y0), pixel(halfWidth, y1), pixel(-halfWidth, y1)});
+    };
+    bar(-0.045f, -0.018f);
+    bar(-0.007f, 0.045f);
+}
+
 template<class MakeVertex>
 void append(std::vector<Vertex> &vertices, Vec3 center, const std::array<End, 6> &ends, int count,
             int width, MakeVertex makeVertex)
 {
     constexpr float turn = 2 * pi;
-    const float strandRadius = width == 1 ? 0.031f : 0.025f;
-    const float braidRadius = width == 1 ? 0.0f : 1.04f * strandRadius / std::sin(pi / width);
+    const float strandSize = strandRadius(width);
+    const float braidSize = braidRadius(width);
 
     auto sweep = [&](End entry, End exit, float startDistance, float endDistance)
     {
@@ -92,10 +133,10 @@ void append(std::vector<Vertex> &vertices, Vec3 center, const std::array<End, 6>
             {
                 const float phase = roll + turn * strand / width;
                 const Vec3 offset = add(scale(base, std::cos(phase)), scale(side, std::sin(phase)));
-                const Vec3 strandCenter = add(position, scale(offset, braidRadius));
+                const Vec3 strandCenter = add(position, scale(offset, braidSize));
                 Ring ring;
                 for (int index = 0; index <= strandSides; ++index)
-                    ring[index] = makeVertex(add(strandCenter, scale(normals[index], strandRadius)), normals[index],
+                    ring[index] = makeVertex(add(strandCenter, scale(normals[index], strandSize)), normals[index],
                                              static_cast<float>(index) / strandSides, t);
                 const bool cap = (step == 0 && entry.cap) || (step == steps && exit.cap);
                 for (int index = 0; index < strandSides; ++index)
@@ -126,7 +167,7 @@ void append(std::vector<Vertex> &vertices, Vec3 center, const std::array<End, 6>
     else
     {
         // A rounded knot joins the bundles at branches.
-        const float hubRadius = braidRadius + strandRadius + 0.016f;
+        const float hubRadius = braidSize + strandSize + 0.016f;
         constexpr int rings = 5, slices = 10;
         auto knot = [&](int row, int column)
         {
